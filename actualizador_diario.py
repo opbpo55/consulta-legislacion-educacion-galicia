@@ -31,7 +31,7 @@ import smtplib
 import sqlite3
 import time
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -47,8 +47,18 @@ TMP_DIR = Path(os.environ.get("RUNNER_TEMP", "/tmp" if os.name != "nt" else str(
 RECIPIENT_EMAIL = os.environ.get("NOTIFY_EMAIL", "oscar.perez.instituto@gmail.com")
 TARGET_SUBFOLDER = "08_Resolucions_Instrucions_Anuncios"
 HISTORICO_SUBFOLDER = "99_Historico_Derogadas"
-MAX_NEW_PER_RUN = 25
+MAX_NEW_PER_RUN = 35
 _DRIVE_WEBHOOK_UNCONFIGURED_LOGGED = False
+
+
+def get_lookback_days() -> int:
+    """Devuelve los días hacia atrás a revisar en DOG y BOE (por defecto 7, rango 1..90)."""
+    raw = os.environ.get("LOOKBACK_DAYS", "7").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 7
+    return max(1, min(val, 90))
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ActualizadorLegislativoGalicia/2.1 (Educacion)",
@@ -159,8 +169,14 @@ def infer_etapas(title: str, default_etapa: str = "Transversal") -> list[str]:
             "profesorado",
             "non universitario",
             "sistema educativo",
+            "educación dixital",
+            "educación digital",
         )
     ) or re.search(r"\bneae\b", t):
+        etapas.add("Transversal")
+    if "educación dixital" in t or "educación digital" in t:
+        etapas.add("ESO")
+        etapas.add("Bacharelato")
         etapas.add("Transversal")
     if not etapas and default_etapa:
         etapas.add(default_etapa)
@@ -336,8 +352,36 @@ def is_relevant_edu_option2(
         "non universitario",
         "no universitario",
         "instituto de educación secundaria",
+        "educación dixital",
+        "educación digital",
+        "sistema educativo",
+        "ensino non universitario",
+        "enseñanza no universitaria",
+        "lei de educación",
+        "ley de educación",
+        "dereitos dixitais",
+        "derechos digitales",
+        "autoridade do profesorado",
+        "convivencia escolar",
+        "centros sostidos con fondos públicos",
+        "comunidade educativa",
+        "ensino público",
+        "ensino concertado",
     )
-    if has_explicit_stage or any(k in t for k in transversal_signals) or bool(re.search(r"\b(neae|ies)\b", t)):
+    title_low = _clean_space(title).lower()
+    title_no_dept = re.sub(r"(conseller[ií]a|ministerio)\s+de\s+educaci[oó]n[^\.,;]*", "", title_low)
+    is_high_rank_edu = bool(
+        re.match(r"^(?:lei|ley|real decreto|decreto|orde|orden)\b", title_low)
+    ) and any(
+        k in title_no_dept
+        for k in ("educación", "educacion", "ensino", "ensinanza", "enseñanza")
+    )
+    if (
+        has_explicit_stage
+        or is_high_rank_edu
+        or any(k in t for k in transversal_signals)
+        or bool(re.search(r"\b(neae|ies)\b", t))
+    ):
         return True, "matched_option2"
 
     return False, "no_target_stage_signal"
@@ -474,6 +518,11 @@ def is_relevant_edu(
         "inspección educativa",
         "consello escolar",
         "xade",
+        "educación dixital",
+        "educación digital",
+        "sistema educativo",
+        "comunidade educativa",
+        "convivencia escolar",
     )
 
     if (
@@ -667,7 +716,30 @@ def _collect_pdf_links_from_node(session: requests.Session, node_url: str, base_
     return final_title, pub_date, links
 
 
-def check_portal_normativa(session: requests.Session, filter_mode: str | None = None) -> list[dict]:
+def _record_source_error(source_errors: list[str] | None, msg: str) -> None:
+    print(f"[Crawler] {msg}")
+    if source_errors is not None and msg not in source_errors:
+        source_errors.append(msg)
+
+
+def _dog_link_to_pdf(link: str) -> str:
+    url = (link or "").strip()
+    if "xunta.gal/dog/" in url.lower() and url.lower().endswith(".html"):
+        return url[:-5] + ".pdf"
+    return url
+
+
+def _as_list(val: Any) -> list[Any]:
+    if val is None:
+        return []
+    return val if isinstance(val, list) else [val]
+
+
+def check_portal_normativa(
+    session: requests.Session,
+    filter_mode: str | None = None,
+    source_errors: list[str] | None = None,
+) -> list[dict]:
     """Rastrea normativa reciente filtrada por códigos oficiales tid_level de ESO, Bach y FP."""
     level_queries = [
         ("ESO", {"tid_level": "83"}),
@@ -700,6 +772,7 @@ def check_portal_normativa(session: requests.Session, filter_mode: str | None = 
                 }
                 r = session.get(base_url, params=q_full, headers=HEADERS, timeout=20)
             if r.status_code != 200:
+                _record_source_error(source_errors, f"Portal Normativa ({etapa_label}): HTTP {r.status_code}")
                 continue
             soup = BeautifulSoup(r.text, "html.parser")
             for row in soup.select(".view-content .views-row")[:15]:
@@ -716,7 +789,7 @@ def check_portal_normativa(session: requests.Session, filter_mode: str | None = 
                 entry = nodes.setdefault(node_url, {"title": title, "pub_date": pub_date, "etapas": set(), "hint": etapa_label})
                 entry["etapas"].add(etapa_label)
         except Exception as e:
-            print(f"[Crawler] Error en portal/normativa ({etapa_label}): {e}")
+            _record_source_error(source_errors, f"Portal Normativa ({etapa_label}): {e}")
 
     candidates: list[dict] = []
     for node_url, info in nodes.items():
@@ -744,7 +817,11 @@ def check_portal_normativa(session: requests.Session, filter_mode: str | None = 
     return candidates
 
 
-def check_portal_anuncios(session: requests.Session, filter_mode: str | None = None) -> list[dict]:
+def check_portal_anuncios(
+    session: requests.Session,
+    filter_mode: str | None = None,
+    source_errors: list[str] | None = None,
+) -> list[dict]:
     """Rastrea anuncios y resoluciones recientes filtrados por tid_level de ESO, Bach y FP."""
     levels = [
         ("ESO", "83"),
@@ -771,6 +848,7 @@ def check_portal_anuncios(session: requests.Session, filter_mode: str | None = N
                 }
                 r = session.get(base_url, params=params_full, headers=HEADERS, timeout=20)
             if r.status_code != 200:
+                _record_source_error(source_errors, f"Portal Anuncios ({etapa_label}): HTTP {r.status_code}")
                 continue
             soup = BeautifulSoup(r.text, "html.parser")
             cards = soup.select(".grid-advertisements")
@@ -790,7 +868,7 @@ def check_portal_anuncios(session: requests.Session, filter_mode: str | None = N
                 entry = nodes.setdefault(node_url, {"title": title, "pub_date": pub_date, "etapas": set(), "hint": etapa_label})
                 entry["etapas"].add(etapa_label)
         except Exception as e:
-            print(f"[Crawler] Error en portal/anuncios ({etapa_label}): {e}")
+            _record_source_error(source_errors, f"Portal Anuncios ({etapa_label}): {e}")
 
     candidates: list[dict] = []
     for node_url, info in nodes.items():
@@ -818,13 +896,18 @@ def check_portal_anuncios(session: requests.Session, filter_mode: str | None = N
     return candidates
 
 
-def check_fp_portal(session: requests.Session, filter_mode: str | None = None) -> list[dict]:
+def check_fp_portal(
+    session: requests.Session,
+    filter_mode: str | None = None,
+    source_errors: list[str] | None = None,
+) -> list[dict]:
     """Rastrea novedades y resoluciones recientes del Portal de Formación Profesional."""
     candidates: list[dict] = []
     novas_url = "https://www.edu.xunta.gal/fp/novas"
     try:
         r = session.get(novas_url, headers=HEADERS, timeout=20)
         if r.status_code != 200:
+            _record_source_error(source_errors, f"Portal FP (/fp/novas): HTTP {r.status_code}")
             return candidates
         soup = BeautifulSoup(r.text, "html.parser")
         items = soup.select(".view-content .views-row, article.node")
@@ -856,32 +939,52 @@ def check_fp_portal(session: requests.Session, filter_mode: str | None = None) -
                     "origen": "Portal FP Xunta",
                 })
     except Exception as e:
-        print(f"[Crawler] Error en fp/novas: {e}")
+        _record_source_error(source_errors, f"Portal FP (/fp/novas): {e}")
     return candidates
 
 
-def check_dog_rss(session: requests.Session, filter_mode: str | None = None) -> list[dict]:
-    """Rastrea el RSS diario del DOG aplicando el filtro configurable (opcion1 / opcion2)."""
+def check_dog_rss(
+    session: requests.Session,
+    filter_mode: str | None = None,
+    source_errors: list[str] | None = None,
+) -> list[dict]:
+    """Rastrea os canais RSS oficiais do DOG aplicando o filtro configurable."""
+    rss_feeds = [
+        ("Sumario completo", "https://www.xunta.gal/diario-oficial-galicia/rss/Sumario_gl.rss", False),
+        ("Disposicións xerais", "https://www.xunta.gal/diario-oficial-galicia/rss/Seccion1_gl.rss", True),
+        ("Leis (Rango7)", "https://www.xunta.gal/diario-oficial-galicia/rss/Rango7_gl.rss", True),
+        ("Decretos (Rango5)", "https://www.xunta.gal/diario-oficial-galicia/rss/Rango5_gl.rss", True),
+        ("Ordes (Rango8)", "https://www.xunta.gal/diario-oficial-galicia/rss/Rango8_gl.rss", True),
+        ("Ensino e formación", "https://www.xunta.gal/diario-oficial-galicia/rss/Taxonomia22005_gl.rss", False),
+        ("Centros de ensino", "https://www.xunta.gal/diario-oficial-galicia/rss/Taxonomia21004_gl.rss", False),
+    ]
     candidates: list[dict] = []
-    rss_url = "https://www.xunta.gal/diario-oficial-galicia/rss/"
-    try:
-        r = session.get(rss_url, headers=HEADERS, timeout=20)
-        if r.status_code == 200:
+    for feed_name, rss_url, feed_is_norm in rss_feeds:
+        try:
+            r = session.get(rss_url, headers=HEADERS, timeout=20)
+            if r.status_code != 200:
+                _record_source_error(source_errors, f"DOG RSS ({feed_name}): HTTP {r.status_code}")
+                continue
             soup = BeautifulSoup(r.content, "xml")
             for it in soup.find_all("item"):
                 title = _clean_space(it.title.get_text(strip=True)) if it.title else ""
+                if not title or title.lower() == "sumario":
+                    continue
                 desc = _clean_space(it.description.get_text(strip=True)) if it.description else ""
                 link = _clean_space(it.link.get_text(strip=True)) if it.link else ""
                 pub_raw = _clean_space(it.pubDate.get_text(strip=True)) if it.pubDate else ""
                 if not link:
                     continue
-                ok, _ = is_relevant_edu(title, desc, is_dog=True, mode=filter_mode, from_normativa=False)
+                item_from_norm = feed_is_norm or title.lower().startswith(
+                    ("lei ", "real decreto", "decreto ", "orde ", "instrución", "corrección ")
+                )
+                ok, _ = is_relevant_edu(title, desc, is_dog=True, mode=filter_mode, from_normativa=item_from_norm)
                 if not ok:
                     continue
                 etapas = infer_etapas(f"{title} {desc}")
                 candidates.append({
-                    "title": title or "Resolución DOG",
-                    "source_url": link,
+                    "title": title,
+                    "source_url": _dog_link_to_pdf(link),
                     "detail_url": link,
                     "pub_date": parse_date_iso(pub_raw),
                     "ambito": "Autonómico (Galicia)",
@@ -889,8 +992,157 @@ def check_dog_rss(session: requests.Session, filter_mode: str | None = None) -> 
                     "etapas": etapas,
                     "origen": "Diario Oficial de Galicia (DOG)",
                 })
-    except Exception as e:
-        print(f"[Crawler] Error en DOG RSS: {e}")
+        except Exception as e:
+            _record_source_error(source_errors, f"DOG RSS ({feed_name}): {e}")
+    return candidates
+
+
+def check_dog_archive_days(
+    session: requests.Session,
+    lookback_days: int = 7,
+    filter_mode: str | None = None,
+    source_errors: list[str] | None = None,
+) -> list[dict]:
+    """Revisa as edicións diarias do DOG nos últimos `lookback_days` días."""
+    candidates: list[dict] = []
+    for i in range(max(1, lookback_days)):
+        dt = datetime.now() - timedelta(days=i)
+        dt_iso = dt.strftime("%Y-%m-%d")
+        dt_year = dt.strftime("%Y")
+        dt_compact = dt.strftime("%Y%m%d")
+
+        for sec in ("Secciones1_gl.html", "Secciones3_gl.html"):
+            url = f"https://www.xunta.gal/dog/Publicados/{dt_year}/{dt_compact}/{sec}"
+            try:
+                r = session.get(url, headers=HEADERS, timeout=15)
+                if r.status_code == 404:
+                    continue
+                if r.status_code != 200:
+                    _record_source_error(source_errors, f"DOG Arquivo ({dt_iso} {sec}): HTTP {r.status_code}")
+                    continue
+                soup = BeautifulSoup(r.text, "html.parser")
+                for a in soup.find_all("a", href=True):
+                    href = a["href"].strip()
+                    if "anuncio" not in href.lower() or not href.lower().endswith(".html"):
+                        continue
+                    title = _clean_space(a.get_text(" ", strip=True))
+                    if not title or title.lower() == "descargar pdf":
+                        continue
+                    abs_html = urljoin("https://www.xunta.gal", href)
+                    abs_pdf = _dog_link_to_pdf(abs_html)
+                    ok, _ = is_relevant_edu(
+                        title,
+                        is_dog=True,
+                        mode=filter_mode,
+                        from_normativa=(sec == "Secciones1_gl.html"),
+                    )
+                    if not ok:
+                        continue
+                    etapas = infer_etapas(title)
+                    candidates.append({
+                        "title": title,
+                        "source_url": abs_pdf,
+                        "detail_url": abs_html,
+                        "pub_date": dt_iso,
+                        "ambito": "Autonómico (Galicia)",
+                        "etapa": etapas[0],
+                        "etapas": etapas,
+                        "origen": "Diario Oficial de Galicia (DOG)",
+                    })
+            except Exception as e:
+                _record_source_error(source_errors, f"DOG Arquivo ({dt_iso} {sec}): {e}")
+    return candidates
+
+
+def check_boe_days(
+    session: requests.Session,
+    lookback_days: int = 7,
+    filter_mode: str | None = None,
+    source_errors: list[str] | None = None,
+) -> list[dict]:
+    """Consulta a API OpenData diaria do BOE para detectar normativa educativa estatal."""
+    candidates: list[dict] = []
+    boe_headers = dict(HEADERS)
+    boe_headers["Accept"] = "application/json"
+
+    for i in range(max(1, lookback_days)):
+        dt = datetime.now() - timedelta(days=i)
+        dt_iso = dt.strftime("%Y-%m-%d")
+        dt_compact = dt.strftime("%Y%m%d")
+        url = f"https://www.boe.es/datosabiertos/api/boe/sumario/{dt_compact}"
+
+        try:
+            r = session.get(url, headers=boe_headers, timeout=15)
+            if r.status_code == 404:
+                continue
+            if r.status_code != 200:
+                _record_source_error(source_errors, f"BOE API ({dt_iso}): HTTP {r.status_code}")
+                continue
+
+            payload = r.json()
+            diario_list = _as_list((payload.get("data") or {}).get("sumario", {}).get("diario"))
+            for diario in diario_list:
+                if not isinstance(diario, dict):
+                    continue
+                for sec in _as_list(diario.get("seccion")):
+                    if not isinstance(sec, dict):
+                        continue
+                    sec_code = str(sec.get("codigo") or "")
+                    if sec_code not in ("1", "3"):
+                        continue
+                    for dep in _as_list(sec.get("departamento")):
+                        if not isinstance(dep, dict):
+                            continue
+                        dep_name = _clean_space(str(dep.get("nombre") or ""))
+                        dep_upper = dep_name.upper()
+                        if "COMUNIDAD AUTÓNOMA DE GALICIA" in dep_upper or "GALICIA" in dep_upper:
+                            continue
+                        if not any(k in dep_upper for k in ("EDUCACIÓN", "FORMACIÓN PROFESIONAL", "JEFATURA DEL ESTADO")):
+                            continue
+
+                        items_collected = list(_as_list(dep.get("item")))
+                        for ep in _as_list(dep.get("epigrafe")):
+                            if isinstance(ep, dict):
+                                items_collected.extend(_as_list(ep.get("item")))
+
+                        for it in items_collected:
+                            if not isinstance(it, dict):
+                                continue
+                            titulo = _clean_space(str(it.get("titulo") or ""))
+                            if not titulo:
+                                continue
+                            pdf_field = it.get("url_pdf")
+                            pdf_url = (
+                                str(pdf_field.get("texto") or "")
+                                if isinstance(pdf_field, dict)
+                                else str(pdf_field or "")
+                            ).strip()
+                            if not pdf_url:
+                                continue
+                            detail_url = str(it.get("url_html") or pdf_url).strip()
+
+                            ok, _ = is_relevant_edu(
+                                titulo,
+                                dep_name,
+                                is_dog=True,
+                                mode=filter_mode,
+                                from_normativa=(sec_code == "1"),
+                            )
+                            if not ok:
+                                continue
+                            etapas = infer_etapas(titulo)
+                            candidates.append({
+                                "title": titulo,
+                                "source_url": pdf_url,
+                                "detail_url": detail_url,
+                                "pub_date": dt_iso,
+                                "ambito": "Estatal (BOE)",
+                                "etapa": etapas[0],
+                                "etapas": etapas,
+                                "origen": "Boletín Oficial del Estado (BOE)",
+                            })
+        except Exception as e:
+            _record_source_error(source_errors, f"BOE API ({dt_iso}): {e}")
     return candidates
 
 
@@ -1297,11 +1549,16 @@ def send_notification_email(
     sources_checked: list[str],
     archived_docs: list[dict] | None = None,
     filter_mode: str = "opcion1",
+    source_errors: list[str] | None = None,
+    lookback_days: int = 7,
 ):
     """Envía un correo electrónico con los resultados de la comprobación."""
+    import html as html_lib
+
     smtp_user = os.environ.get("GMAIL_USER", RECIPIENT_EMAIL)
     smtp_pass = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
     archived = archived_docs or []
+    errors = source_errors or []
     eff_mode = "opcion2" if (filter_mode or "").strip().lower() == "opcion2" else "opcion1"
     mode_label = (
         "Opción 2 (Lexislación + convocatorias/programas ESO/Bach/FP)"
@@ -1314,6 +1571,18 @@ def send_notification_email(
     msg = MIMEMultipart()
     msg["From"] = f"Actualizador Legislación Galicia <{smtp_user}>"
     msg["To"] = RECIPIENT_EMAIL
+
+    errors_html = ""
+    if errors:
+        shown_errs = errors[:10]
+        extra_note = f"<li><em>... e {len(errors) - 10} aviso(s) máis</em></li>" if len(errors) > 10 else ""
+        items_err = "".join(f"<li><code>{html_lib.escape(str(e))}</code></li>" for e in shown_errs) + extra_note
+        errors_html = f"""
+        <div style="background: #fff5f5; padding: 14px; border-radius: 6px; border-left: 4px solid #c53030; margin: 15px 0;">
+            <p style="margin-top: 0;"><strong>⚠️ Avisos técnicos en fontes oficiais durante a comprobación:</strong></p>
+            <ul style="margin-bottom: 0; padding-left: 20px; font-size: 13px;">{items_err}</ul>
+        </div>
+        """
 
     archived_html = ""
     if archived:
@@ -1329,11 +1598,12 @@ def send_notification_email(
         """
 
     if not updated_docs and not archived:
-        msg["Subject"] = f"✅ Comprobación Legislativa Galicia: Sen novidades ({datetime.now().strftime('%d/%m/%Y')})"
+        warn_prefix = "⚠️ " if errors else "✅ "
+        msg["Subject"] = f"{warn_prefix}Comprobación Legislativa Galicia: Sen novidades ({datetime.now().strftime('%d/%m/%Y')})"
         none_detail = (
-            "Non se detectaron novas ordes, decretos, resolucións nin convocatorias de ESO, Bacharelato ou FP nas últimas 24 horas."
+            f"Non se detectaron novas ordes, decretos, resolucións nin convocatorias de ESO, Bacharelato ou FP nos últimos {lookback_days} días."
             if eff_mode == "opcion2"
-            else "Non se detectaron novas leis, decretos, ordes, instrucións nin resolucións normativas de ESO, Bacharelato ou FP nas últimas 24 horas."
+            else f"Non se detectaron novas leis, decretos, ordes, instrucións nin resolucións normativas de ESO, Bacharelato ou FP nos últimos {lookback_days} días."
         )
         body = f"""
         <html>
@@ -1341,11 +1611,12 @@ def send_notification_email(
             <div style="background: #f7fafc; padding: 20px; border-radius: 8px; border: 1px solid #e2e8f0;">
                 <h2 style="color: #2b6cb0; margin-top: 0;">✅ Comprobación Diaria de Legislación Educativa</h2>
                 <p>Ola Óscar,</p>
-                <p>Realizouse con éxito a comprobación programada o <strong>{today_str}</strong>.</p>
-                <p style="margin-top: 0;"><strong>Modo activo:</strong> {mode_label}</p>
+                <p>Realizouse a comprobación programada o <strong>{today_str}</strong>.</p>
+                <p style="margin-top: 0;"><strong>Modo activo:</strong> {mode_label} | <strong>Rango revisado:</strong> últimos {lookback_days} días</p>
                 <div style="background: #ffffff; padding: 15px; border-radius: 6px; border-left: 4px solid #48bb78; margin: 15px 0;">
                     <p style="margin: 0;"><strong>Resultado:</strong> {none_detail}</p>
                 </div>
+                {errors_html}
                 <p><strong>Fontes oficiais auditadas hoxe:</strong></p>
                 <ul>
                     {"".join(f"<li>{s}</li>" for s in sources_checked)}
@@ -1363,8 +1634,9 @@ def send_notification_email(
             <div style="background: #f7fafc; padding: 20px; border-radius: 8px; border: 1px solid #e2e8f0;">
                 <h2 style="color: #2b6cb0; margin-top: 0;">📁 Actualización de Vixencia (Sen documentos novos)</h2>
                 <p>Ola Óscar,</p>
-                <p>Realizouse a comprobación o <strong>{today_str}</strong> | <strong>Modo activo:</strong> {mode_label}.</p>
+                <p>Realizouse a comprobación o <strong>{today_str}</strong> | <strong>Modo activo:</strong> {mode_label} | <strong>Rango revisado:</strong> últimos {lookback_days} días.</p>
                 {archived_html}
+                {errors_html}
                 <p>As normas anteriores consérvanse marcadas como históricas (non se borran) para manter sempre vixente a resposta do buscador.</p>
             </div>
         </body>
@@ -1381,7 +1653,7 @@ def send_notification_email(
             doc_items_html += f"""
             <li style="margin-bottom: 12px;">
                 <strong>{d['title']}</strong><br>
-                <span>Páxinas: {d['page_count']} | Etapa(s): {", ".join(d.get("etapas") or [d.get("etapa", "Transversal")])}</span><br>
+                <span>Páxinas: {d['page_count']} | Ámbito: {d.get("ambito", "Galicia")} | Etapa(s): {", ".join(d.get("etapas") or [d.get("etapa", "Transversal")])}</span><br>
                 <a href="{d['source_url']}" style="color: #3182ce;">Ver orixe oficial</a>{drive_link_html}
             </li>
             """
@@ -1401,13 +1673,14 @@ def send_notification_email(
             <div style="background: #f7fafc; padding: 20px; border-radius: 8px; border: 1px solid #e2e8f0;">
                 <h2 style="color: #c53030; margin-top: 0;">🚨 Nova Publicación Normativa Detectada (ESO/Bach/FP)</h2>
                 <p>Ola Óscar,</p>
-                <p>O rastrexador automático detectou e indexou con éxito <strong>{len(updated_docs)} nova(s) disposición(óns)</strong> o {today_str} | <strong>Modo activo:</strong> {mode_label}.</p>
+                <p>O rastrexador automático detectou e indexou con éxito <strong>{len(updated_docs)} nova(s) disposición(óns)</strong> o {today_str} | <strong>Modo activo:</strong> {mode_label} | <strong>Rango revisado:</strong> últimos {lookback_days} días.</p>
                 <div style="background: #ffffff; padding: 15px; border-radius: 6px; border-left: 4px solid #e53e3e; margin: 15px 0;">
                     <ul style="padding-left: 20px; margin: 0;">
                         {doc_items_html}
                     </ul>
                 </div>
                 {archived_html}
+                {errors_html}
                 <p><strong>Actualización automática:</strong> A base de datos foi actualizada e despregada en Render. {drive_status_msg}</p>
                 <p><em>Adxúntanse nesta mensaxe os ficheiros PDF descargados para o teu arquivo persoal.</em></p>
             </div>
@@ -1445,7 +1718,8 @@ def send_notification_email(
 
 def main():
     filter_mode = get_filter_mode()
-    print(f"=== INICIO COMPROBACIÓN DIARIA LEGISLACIÓN ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}) | MODO={filter_mode} ===")
+    lookback_days = get_lookback_days()
+    print(f"=== INICIO COMPROBACIÓN DIARIA LEGISLACIÓN ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')}) | MODO={filter_mode} | DIAS={lookback_days} ===")
     t0 = time.time()
     db_path = prepare_local_sqlite()
     conn = sqlite3.connect(str(db_path))
@@ -1460,16 +1734,20 @@ def main():
         "Portal Educativo da Xunta (/portal/normativa — ESO, Bacharelato, FP e Réxime xeral)",
         "Portal Educativo da Xunta (/portal/anuncios — ESO, Bacharelato, FP e Réxime xeral)",
         "Portal FP da Xunta (/fp/novas)",
-        f"Diario Oficial de Galicia (DOG RSS con filtro {filter_mode})",
+        f"Diario Oficial de Galicia (DOG RSS oficial + arquivo dos últimos {lookback_days} días con filtro {filter_mode})",
+        f"Boletín Oficial del Estado (BOE API OpenData dos últimos {lookback_days} días con filtro {filter_mode})",
         "Rexistro de normas derrogadas en Lex.gal",
     ]
 
-    print(f"[Crawler] Buscando novas publicacións en fontes oficiais (Modo activo: {filter_mode})...")
+    print(f"[Crawler] Buscando novas publicacións en fontes oficiais (Modo: {filter_mode} | Días: {lookback_days})...")
+    source_errors: list[str] = []
     raw_candidates: list[dict] = []
-    raw_candidates.extend(check_portal_normativa(session, filter_mode=filter_mode))
-    raw_candidates.extend(check_portal_anuncios(session, filter_mode=filter_mode))
-    raw_candidates.extend(check_fp_portal(session, filter_mode=filter_mode))
-    raw_candidates.extend(check_dog_rss(session, filter_mode=filter_mode))
+    raw_candidates.extend(check_portal_normativa(session, filter_mode=filter_mode, source_errors=source_errors))
+    raw_candidates.extend(check_portal_anuncios(session, filter_mode=filter_mode, source_errors=source_errors))
+    raw_candidates.extend(check_fp_portal(session, filter_mode=filter_mode, source_errors=source_errors))
+    raw_candidates.extend(check_dog_rss(session, filter_mode=filter_mode, source_errors=source_errors))
+    raw_candidates.extend(check_dog_archive_days(session, lookback_days=lookback_days, filter_mode=filter_mode, source_errors=source_errors))
+    raw_candidates.extend(check_boe_days(session, lookback_days=lookback_days, filter_mode=filter_mode, source_errors=source_errors))
 
     # Deduplicar por source_url mantendo o primeiro título descritivo
     dedup_candidates: list[dict] = []
@@ -1553,7 +1831,14 @@ def main():
     else:
         print("[Update] Comprobación rematada: Ningunha normativa nova hoxe.")
 
-    send_notification_email(new_docs, sources_checked, archived_docs=archived_docs, filter_mode=filter_mode)
+    send_notification_email(
+        new_docs,
+        sources_checked,
+        archived_docs=archived_docs,
+        filter_mode=filter_mode,
+        source_errors=source_errors,
+        lookback_days=lookback_days,
+    )
 
     if db_path.exists():
         try:

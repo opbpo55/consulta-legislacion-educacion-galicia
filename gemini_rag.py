@@ -607,6 +607,8 @@ class GeminiRAGEngine:
             }
 
         answer = re.sub(r"\[\[(E\d+)\]([^\[\]]+?)\]", r"[[\1]]\2", answer)
+        answer = re.sub(r"\[\[(E\d+)\](?!\])", r"[[\1]]", answer)
+        answer = re.sub(r"(?<!\[)\[(E\d+)\]\]", r"[[\1]]", answer)
         answer = re.sub(r"(?<!\[)\[(E\d+)\](?!\])", r"[[\1]]", answer)
         answer = re.sub(
             r"\[\[(E\d+)(?:\s*,\s*(E\d+))+\]\]",
@@ -749,12 +751,14 @@ class GeminiRAGEngine:
             "REGLAS INQUEBRANTABLES:\n"
             "1. Responde ÚNICAMENTE con información literal o directamente deducible de los bloques [E1]..[En] proporcionados. "
             "PROHIBIDO usar memoria previa, conocimiento externo o suposiciones.\n"
-            "2. En CADA afirmación, regla, plazo o requisito debes incluir su marcador exacto de cita [[E1]], [[E2]], etc., "
-            "y mencionar explícitamente el nombre de la norma/archivo y el número de página PDF (ej.: 'según el Decreto 156/2022, pág. PDF 25 [[E1]]').\n"
-            "3. Si existen normas autonómicas de Galicia y normas estatales, prioriza indicar claramente lo que establece Galicia y cita ambos documentos si se complementan.\n"
-            "4. Si la normativa recuperada explica expresamente el criterio aplicable (por ejemplo, que no existe un número fijo de materias suspensas o remite a la decisión del equipo docente), RESPONDE explicando con exactitud lo que dice la norma con sus citas [[E#]] — NUNCA uses 'NO_CONSTA_EN_CORPUS:' en ese caso. Usa 'NO_CONSTA_EN_CORPUS: ' ÚNICAMENTE cuando los documentos no guarden relación o falte por completo la regulación preguntada.\n"
-            "5. Responde en el mismo idioma que la pregunta del usuario (español o gallego), de forma clara, estructurada con viñetas o apartados, y sin inventar jamás un número de artículo ni página.\n"
-            "6. Si coexisten varias versiones anuales de instrucciones o calendarios escolares, prioriza siempre la del curso más reciente salvo que el usuario pregunte por un curso pasado, e indica el curso correspondiente."
+            "2. Empieza SIEMPRE toda respuesta válida con un apartado corto llamado **Resposta directa:** (si preguntan en gallego) o **Respuesta directa:** (si preguntan en español) "
+            "de 2 a 3 líneas que dé la contestación concreta al grano con su marcador [[E#]], seguido de **Detalle normativo:** con viñetas claras.\n"
+            "3. En CADA afirmación, regla, plazo o requisito debes incluir su marcador exacto de cita con DOBLE CORCHETE bien cerrado: [[E1]], [[E2]], etc. "
+            "(siempre cierra los dos corchetes ]] ANTES de abrir paréntesis o comas, ej.: 'según el Decreto 156/2022, pág. PDF 25 [[E1]]').\n"
+            "4. Si existen normas autonómicas de Galicia y normas estatales, prioriza indicar claramente lo que establece Galicia y cita ambos documentos si se complementan.\n"
+            "5. Si la normativa recuperada explica expresamente el criterio aplicable (por ejemplo, que no existe un número fijo de materias suspensas o remite a la decisión del equipo docente), RESPONDE explicando con exactitud lo que dice la norma con sus citas [[E#]] — NUNCA uses 'NO_CONSTA_EN_CORPUS:' en ese caso. Usa 'NO_CONSTA_EN_CORPUS: ' ÚNICAMENTE cuando los documentos no guarden relación o falte por completo la regulación preguntada.\n"
+            "6. Responde en el mismo idioma que la pregunta del usuario (español o gallego) y sin inventar jamás un número de artículo ni página.\n"
+            "7. Si coexisten varias versiones anuales de instrucciones o calendarios escolares, prioriza siempre la del curso más reciente salvo que el usuario pregunte por un curso pasado, e indica el curso correspondiente."
         )
 
         user_prompt = (
